@@ -34,7 +34,8 @@ from hz_common import (HzApiError, exchange_once, log_print,
 LOGIN_NAME, ACC = None, os.environ.get("HANGGONG_ACC", "")
 SES_FALLBACK = os.environ.get(f"HANGGONG_SES_ID_{ACC}", "")
 EXCHANGE_ID = os.environ.get("HANGGONG_EXCHANGE_ID", "11")
-RUN_COUNT = int(os.environ.get("HANGGONG_COUNT", "3"))
+RUN_COUNT_ENV = os.environ.get("HANGGONG_COUNT", "")   # 显式配置优先；空 = 按档位自动
+RUN_COUNT = 3
 TIME_SLEEP = float(os.environ.get("HANGGONG_SLEEP", "0.2"))
 FIRE_LEAD_MS = int(os.environ.get("HANGGONG_FIRE_LEAD_MS", "80"))
 
@@ -310,8 +311,13 @@ def job(target, offset_s):
                 log_print(f"[{n}/{RUN_COUNT}] {rel_txt}耗时{cost_ms:.0f}ms → {msg}{extra}")
             if done or past_deadline or not target_ms:
                 return err is None
-            log_print("活动未开始，500ms 后跟随重试...")
-            time.sleep(0.5)
+            # 跟随重发阶梯：放券后 2 秒内高概率区间 250ms 快跟随，之后 500ms；
+            # 各发相位错开 (n-1)*167ms，避免三发周期性同时重发撞「请勿重复提交」去重
+            elapsed_s = ((time.time() * 1000 + offset_s * 1000) - target_ms) / 1000 if target_ms else 0
+            gap = 0.25 if elapsed_s < 2 else 0.5
+            gap += (n - 1) * 0.167
+            log_print(f"活动未开始，{gap * 1000:.0f}ms 后跟随重试...")
+            time.sleep(gap)
 
     log_print(f"开抢：{RUN_COUNT} 发齐发（含跟随）")
     with ThreadPoolExecutor(max_workers=RUN_COUNT) as ex:
@@ -378,9 +384,19 @@ def main():
         job(None, 0.0)
         return
 
+    # 次数按档位区分：早场 07:00 竞争最激烈（峰值响应 13~41s）默认 5 次，
+    # 其他档位 3 次；显式配置 HANGGONG_COUNT 时以 env 为准
+    global RUN_COUNT
+    target = get_next_run_time()
+    if RUN_COUNT_ENV:
+        RUN_COUNT = max(1, min(int(RUN_COUNT_ENV), 20))
+    elif target.hour == 7:
+        RUN_COUNT = 5
+    else:
+        RUN_COUNT = 3
+
     # 快速校准（±0.5s）先粗算档位距离——判断是否在可执行窗口内
     offset_s, one_way_ms, _ = fast_sync_offset()
-    target = get_next_run_time()
 
     # 智能窗口判定：只处理"当前时刻周围"的档位，不挂长等待
     # - 档位前 ≤ MAX_WAIT_S（定时任务提前 15~25s 启动的等待量）→ 等待并执行
