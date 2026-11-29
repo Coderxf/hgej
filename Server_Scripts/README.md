@@ -48,7 +48,8 @@ export HANGGONG_CRED_API="https://777713.xyz"
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `HANGGONG_EXCHANGE_ID` | 11 | 券种：9=2元 10=4元 11=6元 |
+| `HANGGONG_EXCHANGE_ID_{ACC}` | 11 | **账户级券种**：如 `HANGGONG_EXCHANGE_ID_kong=10` 仅对 kong 生效（9=2元 10=4元 11=6元）|
+| `HANGGONG_COUNT` | 早场5 / 其他3 | 抢购次数 1~20，随档位自动区分 |
 | `HANGGONG_COUNT` | 3 | 抢购次数 1~20 |
 | `HANGGONG_SLEEP` | 0.2 | 提交间隔秒 ≥0.15 |
 

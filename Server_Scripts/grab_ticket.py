@@ -346,6 +346,15 @@ def main():
     LOGIN_NAME = login_name
     USER_ID = login_name
 
+    # 券种：账户级覆盖（HANGGONG_EXCHANGE_ID_{ACC}）> 全局 env > 默认 6 元
+    global EXCHANGE_ID
+    EXCHANGE_ID = (os.environ.get(f"HANGGONG_EXCHANGE_ID_{acc}")
+                   or os.environ.get("HANGGONG_EXCHANGE_ID")
+                   or "11")
+    if EXCHANGE_ID not in ("9", "10", "11"):
+        raise SystemExit(f"券种 ID 非法: {EXCHANGE_ID}（仅 9=2元 10=4元 11=6元）")
+    log_print(f"本账户券种: {EXCHANGE_ID}（{'6元' if EXCHANGE_ID=='11' else '4元' if EXCHANGE_ID=='10' else '2元'}）")
+
     ses_id, source, ua = resolve_ses_id(login_name, SES_FALLBACK, acc)
     SES_ID = ses_id
 
