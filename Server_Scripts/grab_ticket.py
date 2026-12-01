@@ -265,8 +265,19 @@ def query_award_balance():
         return None
 
 
+def should_follow(text):
+    """跟随判定（纯函数，可单测）：响应是否值得继续重发。
+
+    跟随（仍在游戏中）：活动还未开始 / 请勿重复提交（另一发在处理中，
+    去重窗口会清）/ 正在兑换中（已进兑换排队，结果未定）。
+    终止（确定性结果）：兑换成功 / 被抢光 / 积分不足 / 每日限额 / 请先登录。
+    """
+    t = (text or "")
+    return any(k in t for k in ("还未开始", "未开始", "尚未开始", "请勿重复提交", "正在兑换中"))
+
+
 def is_not_started(text):
-    """跟随判定（纯函数，可单测）：响应是否为「活动还未开始」类"""
+    """兼容保留：仅判断「活动还未开始」类"""
     t = (text or "").lower()
     return "还未开始" in t or "未开始" in t
 
@@ -302,7 +313,9 @@ def job(target, offset_s):
             text = msg if err is None else err
             attempt += 1
             # 跟随判定：只有「活动还未开始」需要咬住放券时刻重发
-            done = not is_not_started(text)
+            # 跟随判定：确定性结果（成功/被抢光/限额/失效）终止；
+            # 「还未开始 / 请勿重复提交 / 正在兑换中」仍在游戏中，跟随重发
+            done = not should_follow(text)
             past_deadline = deadline_ms is not None and time.time() * 1000 > deadline_ms
             with lock:
                 shots.append((n, rel_ms, cost_ms, msg))
