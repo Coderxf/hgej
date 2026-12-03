@@ -417,8 +417,15 @@ def main():
     else:
         RUN_COUNT = 3
 
-    # 快速校准（±0.5s）先粗算档位距离——判断是否在可执行窗口内
-    offset_s, one_way_ms, _ = fast_sync_offset()
+    # 时间策略（2026-12-03 定稿）：**兑换第一优先，校准彻底移除**
+    #
+    # ECS 系统时钟由阿里云内网 NTP 同步（偏差 <10ms），与杭工服务器同城机房。
+    # 此前的 Date 头校准（秒级截断采样噪声 ±0.5s）和跳变扫描（拥堵时
+    # 2.6+4+重扫最长 10s+）不但没有提升精度，反而：
+    #   - 串行阻塞启动流程，峰值时吃掉 25s 预算越过档位 → 整场跳过
+    #   - 偏移样本噪声导致发射偏早/偏晚 0.5~1s
+    # 结论：offset 恒为 0，直接信任系统时钟发射
+    offset_s = 0.0
 
     # 智能窗口判定：只处理"当前时刻周围"的档位，不挂长等待
     # - 档位前 ≤ MAX_WAIT_S（定时任务提前 15~25s 启动的等待量）→ 等待并执行
@@ -437,45 +444,15 @@ def main():
             f"手动提前触发请在该档位前 {MAX_WAIT_MS // 1000}s 内运行；"
             f"需要立即发射请用 now 参数"
         )
-    if delta_ms < 0:
+    if delta_ms < -3000:
         raise SystemExit(
             f"本场档位 {target} 已过（{-delta_ms / 1000:.0f}s），跳过。"
             "下一档位将自动尝试，无需干预"
         )
-
-    # 窗口内：距档位 >8s 时做毫秒级跳变扫描精校准（含污染熔断+重扫），
-    # 否则沿用快速校准结果
-    if delta_ms > 8000:
-        scan = phase_scan_offset()
-        if scan is None:
-            # 首次扫描被污染（如抢票高峰上游拥堵），隔 2 秒重扫一次
-            log_print("首次扫描结果被弃用，2 秒后重扫...")
-            time.sleep(2)
-            scan = phase_scan_offset(max_seconds=4.0)
-        if scan is not None:
-            offset_s, _ = scan
-            try:
-                start = time.monotonic()
-                session.get("https://app.hzgh.org.cn", timeout=(3, 5), verify=True)
-                one_way_ms = (time.monotonic() - start) * 1000 / 2
-                log_print(f"毫秒级对齐完成（跳变扫描），单程延迟 {one_way_ms:.0f}ms")
-            except Exception as e:
-                # 该 GET 崩溃会让整场任务一次都不发射（11-24 陈艳场），保底 5ms
-                log_print(f"单程延迟测量失败: {e.__class__.__name__}，取 5ms")
-                one_way_ms = 5.0
-    lead = max(FIRE_LEAD_MS, one_way_ms)
-
-    # 发射前错过检查：校准/预热耗时越过整点超 3s → 申明跳过（此时发射必然空手）
-    now_srv_ms = time.time() * 1000 + offset_s * 1000
-    past_ms = now_srv_ms - target.timestamp() * 1000
-    if past_ms > 3000:
-        log_print(f"准备耗时越过档位 {past_ms / 1000:.0f}s，券已放完，本场跳过")
-        return
-    if past_ms > 0:
-        log_print(f"已过整点 {past_ms:.0f}ms，宽限内立即开抢")
-
-    log_print(f"程序已启动，将在 {target} 执行兑换，共 {RUN_COUNT} 次，间隔 {TIME_SLEEP}s")
-    log_print(f"发射提前量 {lead:.0f}ms（单程延迟 {one_way_ms:.0f}ms）")
+    if delta_ms < 0:
+        log_print(f"已过整点 {-delta_ms:.0f}ms，宽限内立即开抢")
+    lead = FIRE_LEAD_MS   # 80ms，按链路实测调整（ECS→杭工同城）
+    log_print(f"发射提前量 {lead:.0f}ms（系统时钟直发，无校准）")
     ok, actual_lead = wait_until_target(target, offset_s, lead)
     if not ok:
         return
