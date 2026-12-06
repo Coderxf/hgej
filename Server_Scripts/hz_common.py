@@ -283,7 +283,7 @@ def signed_post(endpoint, payload, encrypt_keys=None):
 
 # ================= 业务封装 =================
 def daily_task_workflow(login_name, ses_id):
-    """每日任务链：登录 → 签到×3 → 评论 → 查积分。返回日志列表。"""
+    """每日任务链：前置积分 → 登录 → 签到×3 → 评论 → 积分查询。返回日志列表。"""
     logs = []
 
     def step(name, endpoint, extra, ek=None):
@@ -291,8 +291,20 @@ def daily_task_workflow(login_name, ses_id):
             data = signed_post(endpoint, {"login_name": login_name, "ses_id": ses_id, **extra},
                                encrypt_keys=ek)
             logs.append(f"{name}: {data.get('msg') or '无响应'}")
+            return data
         except HzApiError as e:
             logs.append(f"{name}: 失败 {e}")
+            return None
+
+    # 前置积分查询（计算本次收益用）
+    before_integral = None
+    pre = step("前置积分查询", ENDPOINTS['query'], {})
+    if pre and pre.get('remain_integral'):
+        try:
+            before_integral = int(pre['remain_integral'])
+            logs.append(f"当前积分: {before_integral}")
+        except (ValueError, TypeError):
+            pass
 
     step("登录", ENDPOINTS['login'], {"type": "1"})
     time.sleep(1)
@@ -303,7 +315,19 @@ def daily_task_workflow(login_name, ses_id):
         "related_id": "1232", "content_type": "1", "oper_type": "0",
         "suffix": "png", "content": "好",
     })
-    step("积分查询", ENDPOINTS['query'], {})
+
+    # 积分查询 + 收益计算
+    post = step("积分查询", ENDPOINTS['query'], {})
+    if post and post.get('remain_integral'):
+        try:
+            after = int(post['remain_integral'])
+            logs.append(f"当前积分: {after}")
+            if before_integral is not None:
+                delta = after - before_integral
+                logs.append(f"本次新增: {delta:+d} 积分")
+        except (ValueError, TypeError):
+            pass
+
     return logs
 
 
