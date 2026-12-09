@@ -78,6 +78,13 @@ wnaj8E/Iyr04KsPPU0ypJBD5XsT4cOmZxho5PAhUhAlSJ6MvAf/BAkA64ieVhtQA
 nVU2G0dqUl6D
 -----END RSA PRIVATE KEY-----"""
 
+# RSA 密钥对象只在模块加载时解析一次。容器内单次 RSA.import_key(私钥) 约 17ms，
+# 此前每次请求都重新解析，等于每一发都晚出发十几个毫秒（抢票齐发时 40ms 一档
+# 的错峰被它吃掉近一半）。RsaKey 对象只读，多线程共享安全
+_ENC_PUB_KEY = RSA.import_key(ENCRYPTION_PUBLIC_KEY_PEM)
+_SIGN_PRIV_KEY = RSA.import_key(SIGNING_PRIVATE_KEY_PEM)
+_RESP_PRIV_KEY = RSA.import_key(PRIVATE_KEY_PEM)
+
 ENCRYPT_KEYS = ["login_name", "user_id"]
 NO_SIGN_KEYS = [
     "answerContent", "surveyId", "content", "preContent", "img", "img1",
@@ -206,7 +213,8 @@ def rand_str(n):
 
 
 def rsa_encrypt(pub_pem, s):
-    cipher = PKCS1_v1_5.new(RSA.import_key(pub_pem))
+    key = _ENC_PUB_KEY if pub_pem is ENCRYPTION_PUBLIC_KEY_PEM else RSA.import_key(pub_pem)
+    cipher = PKCS1_v1_5.new(key)
     return base64.b64encode(cipher.encrypt(s.encode('utf-8'))).decode('utf-8')
 
 
@@ -218,8 +226,9 @@ def des3_ecb_pkcs7_encrypt(key24, plaintext):
 
 
 def rsa_sha256_sign(private_key_pem, data_string):
+    key = _SIGN_PRIV_KEY if private_key_pem is SIGNING_PRIVATE_KEY_PEM else RSA.import_key(private_key_pem)
     h = SHA256.new(data_string.encode('utf-8'))
-    return base64.b64encode(pkcs1_15.new(RSA.import_key(private_key_pem)).sign(h)).decode('utf-8')
+    return base64.b64encode(pkcs1_15.new(key).sign(h)).decode('utf-8')
 
 
 def pkcs7_unpad(data):
@@ -231,7 +240,7 @@ def decrypt_data2(data2):
     try:
         rsa_enc_bytes = base64.b64decode(data2[:172])
         des_enc_bytes = base64.b64decode(data2[172:])
-        a = PKCS1_v1_5.new(RSA.import_key(PRIVATE_KEY_PEM)).decrypt(rsa_enc_bytes, None).decode()
+        a = PKCS1_v1_5.new(_RESP_PRIV_KEY).decrypt(rsa_enc_bytes, None).decode()
         key = ("HTt0Hzsu" + a).encode()
         iv = a[:8].encode()
         decrypted = DES3.new(key, DES3.MODE_CBC, iv).decrypt(des_enc_bytes)
