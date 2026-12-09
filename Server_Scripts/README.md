@@ -1,80 +1,89 @@
 # Server_Scripts - 服务器脚本（签到 / 抢票）
 
-部署在阿里云服务器上的两个定时任务，全部修复原脚本的安全与正确性问题：
+部署在阿里云服务器青龙面板上的定时任务：
 
-| 脚本 | 对应原脚本 | 功能 |
-|---|---|---|
-| `daily_task.py` | 原签到脚本 | 会话校验 → 登录 → 签到×3 → 评论 → 查积分 |
-| `grab_ticket.py` | 原抢票脚本 | 服务器时间校准卡点 → 并发兑换 |
+| 脚本 | 功能 |
+|---|---|
+| `daily_task.py` | 每日签到：前置积分 → 登录 → 签到×3 → 评论 → 积分对比 |
+| `grab_ticket.py` | 定时抢票：卡 7:00 / 11:30 / 17:00 档位错峰齐发兑换 |
+| `query_accounts.py` | 管理员查看全部账户 / 设备 / 会话（`VERIFY=1` 逐个校验） |
+| `test_grab_ticket.py` | 单元测试（零外部依赖，0.05s 跑完） |
 
-共用 `hz_common.py`（加解密 / 签名 / UA 池 / IPv4 优先解析）。
+共用 `hz_common.py`（加解密 / 签名 / 凭据中心 / IPv4 优先解析）。
 
-## 本次修复清单（相对服务器旧脚本）
-
-1. **User-Agent 真机化**：旧脚本所有请求自称同一台 2021 年的荣耀 9X（Chrome 91），
-   极易被风控识别。现从 10 款已核实真机 UA 池按 `HANGGONG_UA_INDEX` 选择，
-   **同一账号的两个脚本必须配同一个序号**（保持"同一台手机"自洽）
-2. **app_ver_no 统一**：旧脚本同一"设备"的请求自称 3.1.6 / 3.1.4 / 环境变量三处不一致；
-   现全部统一用 `HANGGONG_V`（默认 3.1.7）
-3. **恢复 TLS 证书校验**：删除 `verify=False`（证书已实测有效）
-4. **修复抢票等待的 elif 漏写**：旧代码 >1 小时分支后会重复补睡 30s，节奏与注释不符
-5. **凭据不再进日志**：旧脚本 `job()` 会把 login_name / ses_id 打印到日志
-6. 解密失败返回 None 而非崩溃；请求加 8s 连接 / 20s 读取超时
-
-## 配置（环境变量）
-
-### 凭据动态化（推荐，替代手工维护 ses_id）
+## 凭据动态化
 
 ```bash
-export HANGGONG_CRED_API="https://777713.xyz"
+export HANGGONG_CRED_API="https://hgej.777713.xyz"
 ```
 
-配好后脚本启动时按 `HANGGONG_USER_ID*`（唯一键）到凭据中心拉取该账户的
-最新 ses_id。凭据的写入由安卓 App / 网页版登录时自动上报——**ses_id 过期
-后任意一端重登即可，无需改服务器任何配置**。
+脚本启动时按 `HANGGONG_USER_ID_{ACC}`（唯一键）到凭据中心拉取该账户的最新
+ses_id 和**真实设备 UA**（安卓 App / 网页版登录时自动上报）。ses_id 过期后
+任意一端重登即可，无需改服务器配置。
 
-传统方式仍然兼容：不配 `HANGGONG_CRED_API`，直接配 `HANGGONG_SES_ID`
-（或后缀形式 `HANGGONG_SES_ID_{ACC}`），失效需手工更新。
+不配 `HANGGONG_CRED_API` 时回退读 `HANGGONG_SES_ID_{ACC}`（传统方式，需手工维护）。
 
-### 账户标识
-
-| 变量 | 说明 |
-|---|---|
-| `HANGGONG_ACC` | 账户后缀（如 `178`/`132`/`kong`），脚本读 `HANGGONG_USER_ID_{ACC}` |
-| `HANGGONG_USER_ID` | 或直接用通用名（无后缀），二选一 |
-| `HANGGONG_USER_ID_{ACC}` | 账户标识（config.sh 现有的加密串），**凭据库唯一匹配键** |
-
-### 抢票参数
+## 环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `HANGGONG_EXCHANGE_ID_{ACC}` | 11 | **账户级券种**：如 `HANGGONG_EXCHANGE_ID_kong=10` 仅对 kong 生效（9=2元 10=4元 11=6元）|
-| `HANGGONG_COUNT` | 早场5 / 其他3 | 抢购次数 1~20，随档位自动区分 |
-| `HANGGONG_COUNT` | 3 | 抢购次数 1~20 |
-| `HANGGONG_SLEEP` | 0.2 | 提交间隔秒 ≥0.15 |
+| `HANGGONG_ACC` | — | 账户后缀（如 `fff`/`kong`），脚本读 `HANGGONG_USER_ID_{ACC}` |
+| `HANGGONG_EXCHANGE_ID_{ACC}` | 11 | 账户级券种：9=2元 10=4元 11=6元（如孔 `=10`） |
+| `HANGGONG_COUNT` | 早场 5 / 其他 3 | 每场发数，1~20 |
+| `HANGGONG_NO_FALLBACK` | 关 | 置 `1` 关闭「积分不够自动降档」 |
+| `HANGGONG_DUP_FOLLOW_S` | 3 | 「请勿重复提交/正在兑换中」只在 T0 后该秒数内跟随重发 |
+| `HANGGONG_MAX_WAIT_S` | 60 | 档位前最长等待秒数，超过即跳过（不挂长等待） |
+| `HANGGONG_FIRE_LEAD_MS` | 80 | 首发发射提前量 |
+| `HANGGONG_V` | 3.1.7 | App 版本号 |
 
-## 部署到服务器
+## 抢票流程（一场）
 
-```bash
-# 本地：上传三个文件
-scp Server_Scripts/hz_common.py Server_Scripts/daily_task.py Server_Scripts/grab_ticket.py \
-  root@777713.xyz:/path/to/scripts/
+1. **窗口判定**：只在档位前 ≤60s 到档位后 3s 内执行；已过点或离档位还远直接
+   退出并说明原因，不发任何请求
+2. **凭据 + 会话校验**：顺带拿到当前积分
+3. **积分预检**：1 积分 = 1 元，6 元券要 6 分。买不起就提前降档改抢买得起的
+   最高档（4 元 → 2 元），不浪费一场
+4. **距档位 5 秒**：并发预热 N 条连接（N = 发数）。现场新建一条连接约 60ms，
+   多线程同时新建 130~200ms，只预热 1 条时第 2 发起全部严重晚发
+5. **发射**：T0−80ms 起，每 40ms 一发；收到「活动还未开始」按阶梯间隔重发，
+   咬住晚于整点的放券时刻，上限 T0+60s
+6. **抢后确认**：直接查卡券记录判定本场是否真的拿到券。高峰期一发响应要
+   12~40 秒，超过 20 秒读超时的那一发在服务端可能已经成功——以记录为准，
+   不以响应文案为准
 
-# 服务器：依赖
-pip3 install requests pycryptodome pycryptodomex -i https://mirrors.aliyun.com/pypi/simple/
+日志结尾固定一行结论：
 
-# 部署前必跑单元测试（等待梯度/档位/锚点提取等核心逻辑，0.02s 跑完）
-python3 -m unittest test_grab_ticket -v
-
-# 手动运行（凭据中心模式）
-export HANGGONG_CRED_API="https://777713.xyz"
-export HANGGONG_ACC=178                     # 或直接 export HANGGONG_USER_ID=<加密串>
-python3 daily_task.py
-python3 grab_ticket.py     # 常驻，等下一个档位自动抢
+```
+【本场结果】✔ 已获得 绿色出行6元抵扣券 ×1（2026-12-10 07:00:13 入账）
+【本场结果】○ 本场未获得；今日已兑换过（2026-12-10 07:00:13 入账）
+【本场结果】✘ 未获得券（券被抢光 / 积分不足 / 今日兑换次数已用完）
 ```
 
-> ses_id 过期时脚本退出并提示「去 App 重登该手机号」——App 端重登后凭据
-> 自动同步到凭据中心，下次运行自动生效，无需改任何配置。
+## 定时任务注意事项
 
-> 抢票脚本 `grab_ticket.py` 自身带档位等待，可直接常驻或由 cron 在档位前几分钟拉起。
-> ses_id 过期时脚本会直接退出并提示重新登录，不会白跑。
+- **提前 20~35 秒启动**，别只提前 2~3 秒：凭据拉取 + 会话校验高峰时能吃掉
+  10 秒，太贴近档位会被拖过点
+- **青龙面板同时运行的任务数有上限（默认 4 个）**。同一档位触发超过 4 个任务
+  时，多出的要等前面的任务整个跑完（40 秒以上）才启动，必然过点。要么在面板
+  调大任务并发数，要么减少同一档位同时触发的任务数。日志出现「本场档位 … 已过
+  N 秒」且定时本身早于档位，就是这个原因
+- 实名用户每天最多兑换 1 次；认证会员 2 次
+- 抵扣券按面额从高到低核销，乘车金额低于面额的部分作废，券种按需配置
+
+## 部署与测试
+
+```bash
+# 本地：上传
+scp Server_Scripts/hz_common.py Server_Scripts/daily_task.py \
+    Server_Scripts/grab_ticket.py aliyun:/root/qinglong/data/scripts/
+
+# 服务器：清理旧字节码后在容器内跑单元测试
+ssh aliyun 'rm -rf /root/qinglong/data/scripts/__pycache__ && \
+  docker exec -w /ql/data/scripts qinglong_web_1 python3 -m unittest test_grab_ticket'
+
+# 手动补抢（立即发射，跳过档位等待）
+docker exec -w /ql/data/scripts qinglong_web_1 task hgejfff.py now
+```
+
+单元测试须在 `Server_Scripts` 目录下运行（`python -m unittest test_grab_ticket`），
+在仓库根目录会报 `ModuleNotFoundError` 的假失败。

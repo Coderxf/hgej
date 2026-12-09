@@ -2,17 +2,22 @@
 grab_ticket.py - 定时抢票：等下一个 7:00 / 11:30 / 17:00 卡点并发兑换
 依赖同目录 hz_common.py。
 
-抢票优化（2026-11-18）：
-1. 连接预热：距目标 5 秒时预付 TCP/TLS 握手，整点首飞不再付握手延迟
-2. 发射提前量：按时间同步测得的单程延迟提前发射，请求到达服务端恰好卡点
-3. 全量计时日志：同步 RTT/偏移、预热耗时、每发相对目标的偏差与耗时、
-   补试记录、抢后余额——留作每场复盘
+抢票要点：
+1. 踩点：信任 ECS 系统时钟（NTP 同步，偏差 <1ms），offset 恒 0，不做校准
+2. 免建连：距目标 5 秒时并发预热 N 条连接，整点每一发都直接复用
+   （现场新建一条连接约 60ms，多线程同时新建 130~200ms，第 2 发起会严重晚发）
+3. 错峰齐发：N 发按 40ms 阶梯射出，各发独立跟随「活动还未开始」
+4. 结果以卡券记录为准：高峰期响应可超过读超时，超时的那一发在服务端可能
+   已经兑换成功，抢后直接查卡券记录判定本场真实结果
+5. 积分预检：积分不够兑配置的券种时，自动降档改抢买得起的最高档
 
 环境变量（可选）：
-  HANGGONG_EXCHANGE_ID    券种：9=2元 10=4元 11=6元（默认 11）
-  HANGGONG_COUNT          抢购次数 1~20，每账户各 N 次（默认 3）
-  HANGGONG_SLEEP          提交间隔秒 ≥0.15（默认 0.2）
-  HANGGONG_FIRE_LEAD_MS   发射提前量毫秒（默认 80，按链路实测调整）
+  HANGGONG_EXCHANGE_ID[_{ACC}]  券种：9=2元 10=4元 11=6元（默认 11）
+  HANGGONG_COUNT          抢购次数 1~20（空 = 早场 5 次、其他档位 3 次）
+  HANGGONG_NO_FALLBACK    置 1 关闭「积分不够自动降档」
+  HANGGONG_DUP_FOLLOW_S   「请勿重复提交/正在兑换中」只在 T0 后该秒数内跟随（默认 3）
+  HANGGONG_MAX_WAIT_S     档位前最长等待秒数（默认 60）
+  HANGGONG_FIRE_LEAD_MS   发射提前量毫秒（默认 80）
 
 用法：
   python3 grab_ticket.py          定时模式：锁定下一档位（7:00/11:30/17:00），
@@ -41,6 +46,17 @@ FIRE_LEAD_MS = int(os.environ.get("HANGGONG_FIRE_LEAD_MS", "80"))
 
 RUN_COUNT = max(1, min(RUN_COUNT, 20))
 TIME_SLEEP = max(TIME_SLEEP, 0.15)
+
+# 券种 → 所需积分。1 积分 = 1 元：签到日志实测兑换 4 元券扣 4 分、6 元券扣 6 分
+AWARD_COST = {"9": 2, "10": 4, "11": 6}
+AWARD_NAME = {"9": "2元", "10": "4元", "11": "6元"}
+# 积分不够兑配置的券种时自动降档改抢买得起的最高档（HANGGONG_NO_FALLBACK=1 关闭）
+NO_FALLBACK = os.environ.get("HANGGONG_NO_FALLBACK", "") == "1"
+# 「请勿重复提交 / 正在兑换中」只在 T0 后这么多个秒内值得跟随重发
+DUP_FOLLOW_WINDOW_S = float(os.environ.get("HANGGONG_DUP_FOLLOW_S", "3"))
+LATE_GRACE_MS = 3000          # 刚过整点这么多毫秒内仍立即开抢
+LATE_REPORT_MS = 600_000      # 过点 10 分钟内启动都算「本场启动晚了」，提示原因
+WARM_URL = "https://app.hzgh.org.cn"
 
 
 def extract_anchor_offsets(results):
@@ -178,6 +194,61 @@ def get_next_run_time(now=None):
     return datetime.combine(today + timedelta(days=1), datetime.strptime("07:00", "%H:%M").time())
 
 
+def judge_window(now, max_wait_ms):
+    """档位窗口判定（纯函数，可单测）：只处理"当前时刻周围"的档位，不挂长等待。
+
+    返回 (状态, 相关档位, 距该档位毫秒)：
+      "run"  —— 档位前 ≤max_wait_ms，或刚过点 ≤LATE_GRACE_MS（宽限内立即开抢）
+      "late" —— 最近档位已过 LATE_GRACE_MS~LATE_REPORT_MS：任务启动晚于档位，
+                放券数秒内即空，抢不到，跳过
+      "far"  —— 距下一档位超过 max_wait_ms（如中午手动执行）：跳过退出
+    """
+    last = None
+    for day in (now.date() - timedelta(days=1), now.date()):
+        for h, m in [(7, 0), (11, 30), (17, 0)]:
+            t = datetime.combine(day, datetime.strptime(f"{h:02d}:{m:02d}", "%H:%M").time())
+            if t <= now:
+                last = t
+    late_ms = (now - last).total_seconds() * 1000
+    if late_ms <= LATE_GRACE_MS:
+        return "run", last, -late_ms
+    if late_ms <= LATE_REPORT_MS:
+        return "late", last, late_ms
+    nxt = get_next_run_time(now)
+    delta_ms = (nxt - now).total_seconds() * 1000
+    return ("run" if delta_ms <= max_wait_ms else "far"), nxt, delta_ms
+
+
+def pick_affordable_tier(exchange_id, balance):
+    """积分不够兑当前券种时，改挑买得起的最高档券种（纯函数，可单测）。
+
+    balance 为 None / 本来就够 / 连最低档都买不起时，原样返回 exchange_id。
+    """
+    cost = AWARD_COST[exchange_id]
+    if balance is None or balance >= cost:
+        return exchange_id
+    for tier in ("11", "10", "9"):
+        if cost > AWARD_COST[tier] <= balance:
+            return tier
+    return exchange_id
+
+
+def find_award_since(records, since):
+    """从 OL83 卡券记录里挑出领取时间不早于 since 的券，按领取时间升序（纯函数）。
+
+    create_time 形如 "2026-05-20 11:30:00"；解析不了的记录忽略。
+    """
+    hits = []
+    for r in records or []:
+        try:
+            created = datetime.strptime(str((r or {}).get("create_time"))[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if created >= since:
+            hits.append(r)
+    return sorted(hits, key=lambda r: r.get("create_time") or "")
+
+
 def next_wait_ms(diff_ms):
     """卡点等待梯度（纯函数，可单测）。
 
@@ -196,13 +267,38 @@ def next_wait_ms(diff_ms):
     return 10
 
 
-def wait_until_target(target, offset_s, fire_lead_ms):
-    """按服务器时间卡点等待。
+def warm_connections(n):
+    """并发预热 n 条 TCP/TLS 连接，返回 (成功条数, 总耗时ms)。
 
-    - 5 秒整时做一次连接预热（session 上发一个轻量请求，把可能断开的
-      TCP/TLS 连接重新握好，整点首飞不再付握手成本）
-    - 剩余 fire_lead_ms 时直接返回：由调用方立刻发射，
-      请求经单程延迟恰好到达服务端于目标时刻
+    实测（容器内）：复用连接发一个请求约 7ms；现场新建一条约 60ms（DNS 15ms +
+    urllib3 1.26 每条连接各自加载一遍系统 CA 28ms + TLS 握手），多个线程同时
+    新建时这些 CPU 开销在 GIL 上排队，被放大到 130~200ms。只预热 1 条再 5 并发：
+    [11, 13, 110, 127, 131]ms；预热 5 条再 5 并发：[10, 10, 11, 12, 14]ms。
+    超时收紧到 1.5s+1.5s：最坏 3 秒就放手，不会把整点发射拖晚。
+    """
+    def _touch(_):
+        try:
+            session.get(WARM_URL, timeout=(1.5, 1.5), verify=True)
+            return True
+        except Exception:
+            return False
+
+    t0 = time.monotonic()
+    if n <= 1:
+        ok = 1 if _touch(0) else 0
+    else:
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            ok = sum(ex.map(_touch, range(n)))
+    return ok, (time.monotonic() - t0) * 1000
+
+
+def wait_until_target(target, offset_s, fire_lead_ms, warm_n=1):
+    """按系统时钟卡点等待。
+
+    - 距目标 5 秒时并发预热 warm_n 条连接（齐发每一发一条），整点全部免建连。
+      必须临近整点才预热：服务器 keep-alive 空闲 15~20 秒就断，任务一启动
+      （提前 25~35 秒）就预热的话到整点早已失效，连第 1 发都得现场建连
+    - 剩余 fire_lead_ms 时直接返回：由调用方立刻发射
     返回 (是否等到, 实际提前量ms)。
     """
     warmed = False
@@ -211,13 +307,12 @@ def wait_until_target(target, offset_s, fire_lead_ms):
         diff_ms = target.timestamp() * 1000 - now_ms
         if diff_ms <= fire_lead_ms:
             return True, max(0, -diff_ms)   # 实际提前发射了多少
-        if diff_ms > 5000 and not warmed:
-            try:
-                t0 = time.monotonic()
-                session.get("https://app.hzgh.org.cn", timeout=(3, 5), verify=True)
-                log_print(f"连接预热完成（{time.monotonic() - t0:.0f}ms），整点首飞免握手")
-            except Exception as e:
-                log_print(f"连接预热失败: {e.__class__.__name__}")
+        if not warmed and diff_ms <= 5000:
+            ok_n, cost_ms = warm_connections(warm_n)
+            if ok_n:
+                log_print(f"连接预热完成（{ok_n}/{warm_n} 条，{cost_ms:.0f}ms），整点齐发免建连")
+            else:
+                log_print(f"连接预热失败（{cost_ms:.0f}ms），整点将现场建连")
             warmed = True
         time.sleep(next_wait_ms(diff_ms) / 1000)
 
@@ -246,9 +341,12 @@ def exchange_with_retry():
     return None, last_err
 
 
-def query_award_balance():
-    """查询当前券种可用余额。返回数量或 None。"""
-    award_type = str(max(1, min(3, int(EXCHANGE_ID) - 8)))   # 9→1(2元) 10→2(4元) 11→3(6元)
+def fetch_award_records(award_type):
+    """OL83 查询当前券种的卡券记录（第一页）。返回记录列表，接口失败返回 None。
+
+    注意响应里的 num_2/num_4/num_6 恒为 "0"（抓包样本里有 6 元券记录时
+    num_6 仍是 0），不能当"可用张数"用；可用的是 list 里的记录本身。
+    """
     try:
         from hz_common import signed_post
         d = signed_post(
@@ -256,13 +354,59 @@ def query_award_balance():
             {
                 "login_name": LOGIN_NAME, "user_id": USER_ID, "ses_id": SES_ID,
                 "use_state": "1", "award_type": award_type,
-                "page_size": 10, "page_num": 1,
+                "page_size": 20, "page_num": 1,
             },
         )
-        key = f"num_{award_type}"
-        return int(d.get(key) or 0)
+        if d.get("result") != "0":
+            return None
+        return d.get("list") or []
     except Exception:
         return None
+
+
+def report_result(target, shots):
+    """抢后确认 + 本场结果汇总：以卡券记录为准，而不是以响应文案为准。
+
+    高峰期（尤其 07:00）一发响应要 12~40 秒，超过 20 秒读超时的发在本地记成
+    「超时」，但服务端照样处理完了——同账户稍后的场次回「每天最多兑换1次」
+    就是实证。所以打完直接查卡券记录，看本场有没有新入账的券。
+    """
+    award_type = str(int(EXCHANGE_ID) - 8)   # 9→1(2元) 10→2(4元) 11→3(6元)
+    msgs = [s[3] for s in shots]
+    won_msg = any("兑换成功" in m for m in msgs)
+    capped = any("每天最多兑换" in m for m in msgs)
+    lack = any(("积分不足" in m or "积分不够" in m) for m in msgs)
+    # 结果未定的发（超时 / 仍在服务端处理中）：服务端可能还在排队，多查两次
+    pending = not won_msg and any(
+        _is_transient(m) or "正在兑换中" in m or "请勿重复提交" in m for m in msgs)
+    since = (target - timedelta(minutes=3)) if target else datetime.now() - timedelta(minutes=15)
+    day_start = datetime.combine(since.date(), datetime.min.time())
+
+    run_hits, day_hits, queried = [], [], False
+    for _ in range(3 if pending else 1):
+        records = fetch_award_records(award_type)
+        if records is not None:
+            queried = True
+            run_hits = find_award_since(records, since)
+            day_hits = find_award_since(records, day_start)
+            if run_hits or not pending:
+                break
+        time.sleep(6)
+
+    if not queried:
+        log_print("【本场结果】未能确认：卡券记录查询失败，请以 App 内「我的优惠券」为准")
+    elif run_hits:
+        first = run_hits[0]
+        default_name = f"绿色出行{AWARD_NAME.get(EXCHANGE_ID, '')}抵扣券"
+        log_print(f"【本场结果】✔ 已获得 {first.get('exchange_name') or default_name}"
+                  f" ×{len(run_hits)}（{first.get('create_time')} 入账）")
+    elif won_msg:
+        log_print("【本场结果】✔ 响应为兑换成功（卡券记录暂未同步，以 App 内「我的优惠券」为准）")
+    elif day_hits:
+        log_print(f"【本场结果】○ 本场未获得；今日已兑换过（{day_hits[0].get('create_time')} 入账）")
+    else:
+        reason = "积分不足" if lack else ("今日兑换次数已用完" if capped else "券被抢光")
+        log_print(f"【本场结果】✘ 未获得券（{reason}）")
 
 
 def should_follow(text):
@@ -282,6 +426,23 @@ def is_not_started(text):
     return "还未开始" in t or "未开始" in t
 
 
+def should_follow_after(text, elapsed_s):
+    """带时刻的跟随判定（纯函数，可单测）：该响应在 T0 后 elapsed_s 秒还值不值得重发。
+
+    - 「活动还未开始」：响应快、服务器空闲，说明放券晚于整点，任何时刻都跟随，
+      咬住放券瞬间（11-30 早场放券晚 16 秒，靠第 16 次跟随命中）
+    - 「请勿重复提交 / 正在兑换中」：另一发在服务端处理中，只有游戏刚开始
+      （T0 后 DUP_FOLLOW_WINDOW_S 内）重发才有意义。高峰期这类响应本身
+      16~20 秒才回来，券早已抢光，三周日志里这种重发 0 次命中
+    - 其余（兑换成功 / 被抢光 / 本轮已抢完 / 积分不足 / 每日限额 / 失效）：终态
+    """
+    if not should_follow(text):
+        return False
+    if is_not_started(text):
+        return True
+    return elapsed_s < DUP_FOLLOW_WINDOW_S
+
+
 def job(target, offset_s):
     """错峰齐发：RUN_COUNT 发按 40ms 阶梯错开射出（各发独立跟随）。
 
@@ -290,19 +451,18 @@ def job(target, offset_s):
     错峰而非同毫秒齐射：完全同时的请求会挤进同一个处理槽触发
     「请勿重复提交」去重，错开几十毫秒让每发各占独立处理位，
     总展开 ~80ms 仍稳落在整点突发窗口内。
-    跟随模式：收到「活动还未开始」每 500ms 重发，咬住延迟放券时刻
+    跟随模式：收到「活动还未开始」按阶梯间隔重发，咬住延迟放券时刻
     （17:00 场实测放券晚于整点 2 秒+），上限 T0+60s。
-    target=None（now 立即模式）时不做相对目标计时，只记录发射序与耗时。"""
+    target=None（now 立即模式）时不做相对目标计时与跟随，只记录发射序与耗时。"""
     shots = []   # [(序, 相对目标ms, 耗时ms, 结果文本)]
     target_ms = target.timestamp() * 1000 if target else None
     lock = __import__("threading").Lock()
     seq = itertools.count(start=1)
     stagger_s = 0.04   # 每发错峰 40ms
 
-    def worker():
+    def run_worker():
         n = next(seq)
         time.sleep((n - 1) * stagger_s)   # 错峰阶梯
-        deadline_ms = (target_ms + 60_000) if target_ms else None
         attempt = 0
         while True:
             send_local = time.time() * 1000
@@ -310,41 +470,79 @@ def job(target, offset_s):
             data, err = exchange_with_retry()
             cost_ms = time.time() * 1000 - send_local
             msg = (data.get("msg") or "无响应") if err is None else f"失败: {err}"
-            text = msg if err is None else err
             attempt += 1
-            # 跟随判定：只有「活动还未开始」需要咬住放券时刻重发
-            # 跟随判定：确定性结果（成功/被抢光/限额/失效）终止；
-            # 「还未开始 / 请勿重复提交 / 正在兑换中」仍在游戏中，跟随重发
-            done = not should_follow(text)
-            past_deadline = deadline_ms is not None and time.time() * 1000 > deadline_ms
             with lock:
                 shots.append((n, rel_ms, cost_ms, msg))
                 rel_txt = f"发送于目标{rel_ms:+.0f}ms " if target_ms else ""
                 extra = f"（第{attempt}次尝试）" if attempt > 1 else ""
                 log_print(f"[{n}/{RUN_COUNT}] {rel_txt}耗时{cost_ms:.0f}ms → {msg}{extra}")
-            if done or past_deadline or not target_ms:
-                return err is None
+            if not target_ms:
+                return
+            elapsed_s = ((time.time() * 1000 + offset_s * 1000) - target_ms) / 1000
+            # 终止：确定性结果 / 过 T0+60s / 另一发处理中且已过开局窗口
+            if not should_follow_after(msg, elapsed_s) or elapsed_s > 60:
+                if should_follow(msg) and elapsed_s <= 60:
+                    log_print(f"[{n}/{RUN_COUNT}] 另一发仍在服务端处理中，已过 "
+                              f"T0+{elapsed_s:.1f}s，重发无意义——本发停止")
+                return
             # 跟随重发阶梯：放券后 2 秒内高概率区间 250ms 快跟随，之后 500ms；
             # 各发相位错开 (n-1)*167ms，避免三发周期性同时重发撞「请勿重复提交」去重
-            elapsed_s = ((time.time() * 1000 + offset_s * 1000) - target_ms) / 1000 if target_ms else 0
             gap = 0.25 if elapsed_s < 2 else 0.5
             gap += (n - 1) * 0.167
-            log_print(f"活动未开始，{gap * 1000:.0f}ms 后跟随重试...")
+            why = "活动未开始" if is_not_started(msg) else "另一发处理中"
+            log_print(f"{why}，{gap * 1000:.0f}ms 后跟随重试...")
             time.sleep(gap)
+
+    def worker():
+        try:
+            run_worker()
+        except Exception as e:   # 单发意外异常不能带走整场的统计与结果确认
+            with lock:
+                log_print(f"本发异常: {e.__class__.__name__}: {e}")
 
     log_print(f"开抢：{RUN_COUNT} 发齐发（含跟随）")
     with ThreadPoolExecutor(max_workers=RUN_COUNT) as ex:
         futures = [ex.submit(worker) for _ in range(RUN_COUNT)]
-        success = sum(f.result() for f in futures)
+        for f in futures:
+            f.result()
 
     log_print("—— 本场统计（按发射序） ——")
     for (n, rel, cost, msg) in sorted(shots):
         rel_txt = f" 目标{rel:+.0f}ms" if target_ms else ""
         log_print(f"第{n}发:{rel_txt} 耗时{cost:.0f}ms → {msg}")
-    balance = query_award_balance()
-    if balance is not None:
-        log_print(f"抢后余额确认：当前券种可用 {balance} 张")
-    log_print(f"抢票任务完成（成功响应 {success}/{RUN_COUNT}）")
+    report_result(target, shots)
+    log_print("抢票任务完成")
+
+
+def parse_integral(value):
+    """U005 的 remain_integral 转整数（纯函数，可单测）；缺失/非数字返回 None。"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _remain_desc(delta_ms):
+    return (f"{delta_ms // 3600000}h{(delta_ms % 3600000) // 60000:02d}m"
+            if delta_ms >= 3600000 else f"{delta_ms / 1000:.0f}s")
+
+
+def late_message(slot, late_ms):
+    """档位已过的退出说明：点明「任务启动晚了」及其常见原因（纯函数，可单测）。"""
+    return (
+        f"本场档位 {slot} 已过 {late_ms / 1000:.0f} 秒，抢不到——跳过。\n"
+        "任务启动晚于档位。定时本身早于档位却晚启动，多半是被青龙排队了：面板同时"
+        "运行的任务数有上限（默认 4 个），超出的任务要等前面的任务整个跑完才启动。"
+        "可调大面板的任务并发数，或减少同一档位同时触发的任务数。"
+    )
+
+
+def far_message(target, delta_ms, max_wait_s):
+    return (
+        f"距下一档位 {target} 还有 {_remain_desc(delta_ms)}，不在可执行窗口"
+        f"（档位前 ≤{max_wait_s}s）——跳过，不挂长等待。\n"
+        f"手动提前触发请在该档位前 {max_wait_s}s 内运行；需要立即发射请用 now 参数"
+    )
 
 
 def main():
@@ -366,7 +564,17 @@ def main():
                    or "11")
     if EXCHANGE_ID not in ("9", "10", "11"):
         raise SystemExit(f"券种 ID 非法: {EXCHANGE_ID}（仅 9=2元 10=4元 11=6元）")
-    log_print(f"本账户券种: {EXCHANGE_ID}（{'6元' if EXCHANGE_ID=='11' else '4元' if EXCHANGE_ID=='10' else '2元'}）")
+    log_print(f"本账户券种: {EXCHANGE_ID}（{AWARD_NAME[EXCHANGE_ID]}）")
+
+    now_mode = "now" in sys.argv[1:]
+    max_wait_s = int(os.environ.get("HANGGONG_MAX_WAIT_S", "60"))
+    # 窗口判定前置：一启动就已过点 / 离档位还远，直接退出，不白打凭据与校验请求
+    if not now_mode:
+        state, slot, ms = judge_window(datetime.now(), max_wait_s * 1000)
+        if state == "late":
+            raise SystemExit(late_message(slot, ms))
+        if state == "far":
+            raise SystemExit(far_message(slot, ms, max_wait_s))
 
     ses_id, source, ua = resolve_ses_id(login_name, SES_FALLBACK, acc)
     SES_ID = ses_id
@@ -400,16 +608,42 @@ def main():
         raise SystemExit("会话已失效，请在安卓 App 或网页版重新登录该手机号")
     log_print(f"会话有效（来源: {source}），用户: {info.get('name') or '未知'}")
 
+    # 积分预检：会话校验的 U005 顺带返回当前积分，不额外发请求。
+    # 6 元券要 6 分，而签到每天只进 4~8 分——低积分账户隔三差五「积分不足」
+    # 白打一场（12-06、12-09 曹理德）。买不起就提前改抢买得起的最高档
+    balance = parse_integral(info.get("remain_integral"))
+    if balance is not None:
+        need = AWARD_COST[EXCHANGE_ID]
+        log_print(f"当前积分: {balance}（{AWARD_NAME[EXCHANGE_ID]}券需 {need} 分）")
+        tier = EXCHANGE_ID if NO_FALLBACK else pick_affordable_tier(EXCHANGE_ID, balance)
+        if tier != EXCHANGE_ID:
+            log_print(f"积分不够兑 {AWARD_NAME[EXCHANGE_ID]}券 → 自动降档改抢 "
+                      f"{AWARD_NAME[tier]}券（需 {AWARD_COST[tier]} 分）")
+            EXCHANGE_ID = tier
+        elif balance < need:
+            why = ("已设置 HANGGONG_NO_FALLBACK，不降档" if NO_FALLBACK
+                   else f"连 {AWARD_NAME['9']}券都不够")
+            log_print(f"⚠️ 积分 {balance} 不够兑 {AWARD_NAME[EXCHANGE_ID]}券（需 {need} 分），"
+                      f"且{why}——本场大概率「积分不足」")
+
     # now 立即模式：跳过档位等待直接发射（手动补抢/链路验证）
-    if "now" in (sys.argv[1:] if len(sys.argv) > 1 else []):
+    if now_mode:
         log_print("【立即模式】跳过档位等待，直接发射")
         job(None, 0.0)
         return
 
+    # 窗口复判：凭据拉取 + 会话校验可能耗时数秒，把本来在窗口内的启动拖过了点
+    # - 档位前 ≤ MAX_WAIT_S（定时任务提前 20~35s 启动的等待量）→ 等待并执行
+    # - 刚过点 ≤3s → 宽限内立即开抢；过点更多一律跳过（放券数秒内即空）
+    state, target, delta_ms = judge_window(datetime.now(), max_wait_s * 1000)
+    if state == "late":
+        raise SystemExit(late_message(target, delta_ms))
+    if state == "far":
+        raise SystemExit(far_message(target, delta_ms, max_wait_s))
+
     # 次数按档位区分：早场 07:00 竞争最激烈（峰值响应 13~41s）默认 5 次，
     # 其他档位 3 次；显式配置 HANGGONG_COUNT 时以 env 为准
     global RUN_COUNT
-    target = get_next_run_time()
     if RUN_COUNT_ENV:
         RUN_COUNT = max(1, min(int(RUN_COUNT_ENV), 20))
     elif target.hour == 7:
@@ -419,7 +653,7 @@ def main():
 
     # 时间策略（2026-12-03 定稿）：**兑换第一优先，校准彻底移除**
     #
-    # ECS 系统时钟由阿里云内网 NTP 同步（偏差 <10ms），与杭工服务器同城机房。
+    # ECS 系统时钟由阿里云内网 NTP 同步（实测偏差 <1ms），与杭工服务器同城机房。
     # 此前的 Date 头校准（秒级截断采样噪声 ±0.5s）和跳变扫描（拥堵时
     # 2.6+4+重扫最长 10s+）不但没有提升精度，反而：
     #   - 串行阻塞启动流程，峰值时吃掉 25s 预算越过档位 → 整场跳过
@@ -427,33 +661,12 @@ def main():
     # 结论：offset 恒为 0，直接信任系统时钟发射
     offset_s = 0.0
 
-    # 智能窗口判定：只处理"当前时刻周围"的档位，不挂长等待
-    # - 档位前 ≤ MAX_WAIT_S（定时任务提前 15~25s 启动的等待量）→ 等待并执行
-    # - 档位后一律跳过（放券数秒内即空，过点抢不到，无宽限）
-    # - 其余（如中午手动执行距 17:00 还有数小时）→ 跳过退出
-    MAX_WAIT_MS = int(os.environ.get("HANGGONG_MAX_WAIT_S", "60")) * 1000
-    delta_ms = target.timestamp() * 1000 - (time.time() * 1000 + offset_s * 1000)
-
-    if delta_ms > MAX_WAIT_MS:
-        delta_ms = int(delta_ms)
-        remain_desc = f"{delta_ms // 3600000}h{(delta_ms % 3600000) // 60000:02d}m" \
-            if delta_ms >= 3600000 else f"{delta_ms / 1000:.0f}s"
-        raise SystemExit(
-            f"距下一档位 {target} 还有 {remain_desc}，超出可执行窗口"
-            f"（档位前 ≤{MAX_WAIT_MS // 1000}s）——跳过，不挂长等待。\n"
-            f"手动提前触发请在该档位前 {MAX_WAIT_MS // 1000}s 内运行；"
-            f"需要立即发射请用 now 参数"
-        )
-    if delta_ms < -3000:
-        raise SystemExit(
-            f"本场档位 {target} 已过（{-delta_ms / 1000:.0f}s），跳过。"
-            "下一档位将自动尝试，无需干预"
-        )
     if delta_ms < 0:
         log_print(f"已过整点 {-delta_ms:.0f}ms，宽限内立即开抢")
-    lead = FIRE_LEAD_MS   # 80ms，按链路实测调整（ECS→杭工同城）
+    lead = FIRE_LEAD_MS   # 80ms
     log_print(f"发射提前量 {lead:.0f}ms（系统时钟直发，无校准）")
-    ok, actual_lead = wait_until_target(target, offset_s, lead)
+    # 齐发每一发都要有一条预热好的连接，否则第 2 发起全在现场建连、晚发 130ms+
+    ok, actual_lead = wait_until_target(target, offset_s, lead, warm_n=RUN_COUNT)
     if not ok:
         return
     log_print(f"开抢（实际提前 {actual_lead:.0f}ms 发射）")
